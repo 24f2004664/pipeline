@@ -18,7 +18,7 @@ NODES = [
     "publish",
 ]
 
-INPUTS = [
+REQUIRED_INPUTS = [
     "generation",
     "checksum",
     "canonicalData",
@@ -51,13 +51,13 @@ EVENT_FIELDS = {
     "receiptId",
 }
 
-# session -> persistent state
+# session -> state
 SESSIONS = {}
 
 
-def utf8(value):
-    return value.encode("utf-8")
-
+# ============================================================
+# BASIC HELPERS
+# ============================================================
 
 def compact(value):
     return json.dumps(
@@ -67,17 +67,16 @@ def compact(value):
     )
 
 
-def fingerprint(value):
-    # Used only for comparing JSON structures.
-    return compact(value)
+def utf8(value):
+    return value.encode("utf-8")
 
 
-def digest(values):
+def sha256_json_array(values):
     raw = compact(values).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-def valid_string(value):
+def nonempty_string(value):
     return isinstance(value, str) and len(value) > 0
 
 
@@ -89,13 +88,19 @@ def positive_safe_int(value):
     )
 
 
-def make_session():
+# ============================================================
+# SESSION STATE
+# ============================================================
+
+def new_session():
     return {
         "revision": None,
         "inputs": None,
+
+        # Complete input object, including extra metadata.
         "inputFingerprint": None,
 
-        # Current revision's runtime state.
+        # Current revision state only.
         "nodes": {
             node: {
                 "status": None,
@@ -107,29 +112,48 @@ def make_session():
             for node in NODES
         },
 
-        # Immutable successful content-addressed cache.
+        # Successful immutable content-addressed cache.
         #
         # key -> {
-        #     "artifactDigest": ...,
-        #     "eventId": ...
+        #     "artifactDigest": "...",
+        #     "eventId": "..."
         # }
         "cache": {},
 
-        # Only accepted events are recorded here.
+        # Only accepted events consume IDs.
         #
-        # eventId -> compact canonical JSON
+        # eventId -> compact event JSON
         "eventIds": {},
     }
 
 
-def error(code):
-    return JSONResponse(
-        {"error": code},
-        status_code=409,
-    )
+def reset_revision(state, revision, inputs):
+    state["revision"] = revision
+    state["inputs"] = copy.deepcopy(inputs)
+
+    # IMPORTANT:
+    # Extra metadata is part of revision identity.
+    state["inputFingerprint"] = compact(inputs)
+
+    # Current attempt/terminal/success state is cleared.
+    # Successful content-addressed cache remains untouched.
+    state["nodes"] = {
+        node: {
+            "status": None,
+            "attempt": None,
+            "key": None,
+            "artifactDigest": None,
+            "eventId": None,
+        }
+        for node in NODES
+    }
 
 
-def validate_request(body):
+# ============================================================
+# REQUEST VALIDATION
+# ============================================================
+
+def valid_request(body):
     if not isinstance(body, dict):
         return False
 
@@ -143,7 +167,7 @@ def validate_request(body):
     if not required.issubset(body.keys()):
         return False
 
-    if not valid_string(body["session"]):
+    if not nonempty_string(body["session"]):
         return False
 
     if not positive_safe_int(body["revision"]):
@@ -152,10 +176,8 @@ def validate_request(body):
     if not isinstance(body["inputs"], dict):
         return False
 
-    # Required inputs must all be present and non-empty.
-    # Extra metadata is intentionally allowed.
-    for name in INPUTS:
-        if not valid_string(
+    for name in REQUIRED_INPUTS:
+        if not nonempty_string(
             body["inputs"].get(name)
         ):
             return False
@@ -166,67 +188,24 @@ def validate_request(body):
     return True
 
 
-def validate_event_shape(event):
+def event_shape_valid(event):
+    """
+    INVALID_EVENT is reserved for malformed event structure.
+
+    Semantic problems such as invalid status/attempt/artifact/
+    receipt are handled as ignored events, as required.
+    """
     if not isinstance(event, dict):
         return False
 
-    if set(event.keys()) != EVENT_FIELDS:
-        return False
-
-    if not valid_string(event["eventId"]):
-        return False
-
-    if not positive_safe_int(event["revision"]):
-        return False
-
-    # Node is checked separately because an unknown/wrong node
-    # is an ignorable event according to the specification.
-    if not isinstance(event["node"], str):
-        return False
-
-    if event["status"] not in STATUSES:
-        return False
-
-    if not positive_safe_int(event["attempt"]):
-        return False
-
-    if not isinstance(event["key"], str):
-        return False
-
-    status = event["status"]
-
-    if status == "succeeded":
-        if not valid_string(
-            event["artifactDigest"]
-        ):
-            return False
-    else:
-        if event["artifactDigest"] is not None:
-            return False
-
-    node = event["node"]
-
-    if (
-        node in {"register", "publish"}
-        and status == "succeeded"
-    ):
-        expected = (
-            "receipt:"
-            + node
-            + ":"
-            + event["key"]
-        )
-
-        if event["receiptId"] != expected:
-            return False
-    else:
-        if event["receiptId"] is not None:
-            return False
-
-    return True
+    return set(event.keys()) == EVENT_FIELDS
 
 
-def parent(node):
+# ============================================================
+# DAG
+# ============================================================
+
+def parent_of(node):
     index = NODES.index(node)
 
     if index == 0:
@@ -235,28 +214,35 @@ def parent(node):
     return NODES[index - 1]
 
 
-def dependency_artifact(
-    session,
-    node,
-):
-    p = parent(node)
+def parent_artifact(state, node):
+    parent = parent_of(node)
 
-    if p is None:
+    if parent is None:
         return None
 
-    state = session["nodes"][p]
+    pstate = state["nodes"][parent]
 
-    if state["status"] != "succeeded":
+    if pstate["status"] != "succeeded":
         return None
 
-    return state["artifactDigest"]
+    return pstate["artifactDigest"]
 
 
-def make_key(
-    inputs,
+# ============================================================
+# CACHE KEY
+# ============================================================
+
+def calculate_key(
+    state,
     node,
-    parent_artifact,
 ):
+    inputs = state["inputs"]
+
+    p_artifact = parent_artifact(
+        state,
+        node,
+    )
+
     if node == "verify_data":
         values = [
             inputs["generation"],
@@ -272,7 +258,7 @@ def make_key(
 
     elif node == "train":
         values = [
-            parent_artifact,
+            p_artifact,
             inputs["trainCode"],
             inputs["trainConfig"],
             inputs["runtime"],
@@ -280,7 +266,7 @@ def make_key(
 
     elif node == "evaluate":
         values = [
-            parent_artifact,
+            p_artifact,
             inputs["canonicalData"],
             inputs["evaluateCode"],
             inputs["evaluateConfig"],
@@ -288,36 +274,47 @@ def make_key(
 
     elif node == "register":
         values = [
-            parent_artifact,
+            p_artifact,
             inputs["schemaDigest"],
         ]
 
     elif node == "publish":
         values = [
-            parent_artifact,
+            p_artifact,
             inputs["publishConfig"],
         ]
 
     else:
         return None
 
+    # A downstream key is NULL until parent is reusable.
     if any(value is None for value in values):
         return None
 
-    return digest(values)
+    return sha256_json_array(values)
 
+
+# ============================================================
+# DEPENDENCY DIGESTS
+# ============================================================
 
 def dependency_digests(
-    inputs,
+    state,
     node,
-    cache_key,
-    parent_artifact,
+    key,
 ):
+    inputs = state["inputs"]
+
+    p_artifact = parent_artifact(
+        state,
+        node,
+    )
+
     if node == "verify_data":
         return {
             "generation": inputs["generation"],
             "checksum": inputs["checksum"],
-            "cacheKey": cache_key,
+            "cacheKey": key,
         }
 
     if node == "prepare":
@@ -325,112 +322,78 @@ def dependency_digests(
             "canonicalData": inputs["canonicalData"],
             "prepareCode": inputs["prepareCode"],
             "prepareConfig": inputs["prepareConfig"],
-            "cacheKey": cache_key,
+            "cacheKey": key,
         }
 
     if node == "train":
         return {
-            "prepareArtifact": parent_artifact,
+            "prepareArtifact": p_artifact,
             "trainCode": inputs["trainCode"],
             "trainConfig": inputs["trainConfig"],
             "runtime": inputs["runtime"],
-            "cacheKey": cache_key,
+            "cacheKey": key,
         }
 
     if node == "evaluate":
         return {
-            "trainArtifact": parent_artifact,
+            "trainArtifact": p_artifact,
             "canonicalData": inputs["canonicalData"],
             "evaluateCode": inputs["evaluateCode"],
             "evaluateConfig": inputs["evaluateConfig"],
-            "cacheKey": cache_key,
+            "cacheKey": key,
         }
 
     if node == "register":
         return {
-            "evaluateArtifact": parent_artifact,
+            "evaluateArtifact": p_artifact,
             "schemaDigest": inputs["schemaDigest"],
-            "cacheKey": cache_key,
+            "cacheKey": key,
         }
 
     return {
-        "registerArtifact": parent_artifact,
+        "registerArtifact": p_artifact,
         "publishConfig": inputs["publishConfig"],
-        "cacheKey": cache_key,
+        "cacheKey": key,
     }
 
 
-def reset_revision(
-    session,
-    revision,
-    inputs,
-):
-    session["revision"] = revision
-    session["inputs"] = copy.deepcopy(inputs)
+# ============================================================
+# CACHE HYDRATION
+# ============================================================
 
-    # IMPORTANT:
-    # The entire input object is fingerprinted, including
-    # extra metadata.
-    session["inputFingerprint"] = fingerprint(
-        inputs
-    )
-
-    # Attempts / terminal state belong to the revision.
-    # Successful cache remains untouched.
-    session["nodes"] = {
-        node: {
-            "status": None,
-            "attempt": None,
-            "key": None,
-            "artifactDigest": None,
-            "eventId": None,
-        }
-        for node in NODES
-    }
-
-
-def hydrate_cache(session):
+def hydrate_cache(state):
     """
-    Walk the fixed DAG in order.
+    Reconstruct current reusable state strictly in DAG order.
 
-    A downstream cache key is computed only after its parent
-    has become reusable. This is the important parent-gate.
+    A child cannot obtain a cache key until its parent has
+    already been successfully reused.
     """
-    inputs = session["inputs"]
 
     for node in NODES:
-        state = session["nodes"][node]
+        current = state["nodes"][node]
 
-        # A node with an active current-revision state is not
-        # overwritten here.
-        if state["status"] in {
+        # Do not overwrite an active current-revision state.
+        if current["status"] in {
             "started",
             "retryable_failed",
             "terminal_failed",
         }:
             continue
 
-        parent_artifact = dependency_artifact(
-            session,
+        key = calculate_key(
+            state,
             node,
-        )
-
-        key = make_key(
-            inputs,
-            node,
-            parent_artifact,
         )
 
         if key is None:
             continue
 
-        cached = session["cache"].get(key)
+        cached = state["cache"].get(key)
 
         if cached is None:
             continue
 
-        # Immutable cache reuse.
-        session["nodes"][node] = {
+        state["nodes"][node] = {
             "status": "succeeded",
             "attempt": None,
             "key": key,
@@ -441,52 +404,32 @@ def hydrate_cache(session):
         }
 
 
-def current_key_and_parent(
-    session,
-    node,
-):
-    p = parent(node)
+# ============================================================
+# SUCCESSFUL CACHE
+# ============================================================
 
-    if p is None:
-        parent_artifact = None
-    else:
-        pstate = session["nodes"][p]
-
-        if pstate["status"] != "succeeded":
-            return None, None
-
-        parent_artifact = pstate[
-            "artifactDigest"
-        ]
-
-    key = make_key(
-        session["inputs"],
-        node,
-        parent_artifact,
-    )
-
-    return key, parent_artifact
-
-
-def cache_success(
-    session,
+def commit_success(
+    state,
     node,
     key,
     artifact,
     event_id,
 ):
-    # First successful artifact permanently owns the key.
-    existing = session["cache"].get(key)
+    existing = state["cache"].get(key)
 
     if existing is not None:
-        return existing["artifactDigest"] == artifact
+        # First successful artifact permanently owns key.
+        return (
+            existing["artifactDigest"]
+            == artifact
+        )
 
-    session["cache"][key] = {
+    state["cache"][key] = {
         "artifactDigest": artifact,
         "eventId": event_id,
     }
 
-    session["nodes"][node] = {
+    state["nodes"][node] = {
         "status": "succeeded",
         "attempt": None,
         "key": key,
@@ -497,43 +440,105 @@ def cache_success(
     return True
 
 
-def process_event(
-    session,
+# ============================================================
+# EVENT SEMANTICS
+# ============================================================
+
+def semantically_ignorable(event):
+    """
+    These conditions are explicitly ignored.
+
+    They do NOT consume the event ID.
+    """
+
+    if not isinstance(event.get("revision"), int):
+        return True
+
+    if not positive_safe_int(
+        event.get("attempt")
+    ):
+        return True
+
+    if event.get("node") not in NODES:
+        return True
+
+    if event.get("status") not in STATUSES:
+        return True
+
+    status = event["status"]
+
+    if status == "succeeded":
+        if not nonempty_string(
+            event.get("artifactDigest")
+        ):
+            return True
+    else:
+        if event.get("artifactDigest") is not None:
+            return True
+
+    node = event["node"]
+
+    if (
+        node in {"register", "publish"}
+        and status == "succeeded"
+    ):
+        expected = (
+            "receipt:"
+            + node
+            + ":"
+            + event["key"]
+        )
+
+        if event.get("receiptId") != expected:
+            return True
+
+    elif event.get("receiptId") is not None:
+        return True
+
+    if not isinstance(event.get("key"), str):
+        return True
+
+    return False
+
+
+def apply_event(
+    state,
     event,
     accepted,
     ignored,
 ):
-    node = event["node"]
     event_id = event["eventId"]
 
-    # Wrong revision is explicitly ignored.
-    if event["revision"] != session["revision"]:
+    # --------------------------------------------------------
+    # Older/newer revision mismatch:
+    # event is simply ignored.
+    # --------------------------------------------------------
+
+    if event["revision"] != state["revision"]:
         ignored.append(event_id)
         return None
 
-    # Unknown node is a wrong node and is ignored.
-    if node not in NODES:
+    # --------------------------------------------------------
+    # Semantic invalidity:
+    # ignored, ID is not consumed.
+    # --------------------------------------------------------
+
+    if semantically_ignorable(event):
         ignored.append(event_id)
         return None
 
-    # Invalid attempt/status/artifact/receipt are ignored.
-    # Structural shape has already been checked.
-    if not positive_safe_int(
-        event["attempt"]
-    ):
-        ignored.append(event_id)
-        return None
+    node = event["node"]
 
-    if event["status"] not in STATUSES:
-        ignored.append(event_id)
-        return None
+    # --------------------------------------------------------
+    # Parent gate.
+    #
+    # If parent isn't reusable, this event cannot affect the
+    # child. Ignore it.
+    # --------------------------------------------------------
 
-    # Parent must already be reusable.
-    key, parent_artifact = (
-        current_key_and_parent(
-            session,
-            node,
-        )
+    key = calculate_key(
+        state,
+        node,
     )
 
     if key is None:
@@ -545,26 +550,29 @@ def process_event(
         ignored.append(event_id)
         return None
 
-    state = session["nodes"][node]
+    current = state["nodes"][node]
 
     # --------------------------------------------------------
-    # Immutable successful cache.
+    # Immutable cache already exists.
     # --------------------------------------------------------
 
-    cached = session["cache"].get(key)
+    cached = state["cache"].get(key)
 
     if cached is not None:
+
         if event["status"] == "succeeded":
+
+            # A different artifact is evidence conflict.
             if (
                 event["artifactDigest"]
                 != cached["artifactDigest"]
             ):
                 return "EVIDENCE_CONFLICT"
 
-            # Same evidence but a different new event:
-            # state is already immutable.
-            ignored.append(event_id)
-            return None
+            # IMPORTANT:
+            # Same artifact but different event ID is NOT a
+            # replay. It is another event after success.
+            return "STATUS_CONFLICT"
 
         return "STATUS_CONFLICT"
 
@@ -572,13 +580,14 @@ def process_event(
     # No current state.
     # --------------------------------------------------------
 
-    if state["status"] is None:
-        # Only started(1) can begin a node.
+    if current["status"] is None:
+
+        # Only started(1) can initiate execution.
         if (
             event["status"] == "started"
             and event["attempt"] == 1
         ):
-            session["nodes"][node] = {
+            state["nodes"][node] = {
                 "status": "started",
                 "attempt": 1,
                 "key": key,
@@ -587,12 +596,13 @@ def process_event(
             }
 
             accepted.append(event_id)
-            session["eventIds"][event_id] = (
-                compact(event)
+            state["eventIds"][event_id] = compact(
+                event
             )
+
             return None
 
-        # Completion or attempt > 1 without start.
+        # Completion / attempt > 1 without start.
         ignored.append(event_id)
         return None
 
@@ -600,13 +610,15 @@ def process_event(
     # started(n)
     # --------------------------------------------------------
 
-    if state["status"] == "started":
-        n = state["attempt"]
+    if current["status"] == "started":
+        n = current["attempt"]
 
+        # Lower attempt is ignored.
         if event["attempt"] < n:
             ignored.append(event_id)
             return None
 
+        # Exact attempt completion is accepted.
         if (
             event["attempt"] == n
             and event["status"]
@@ -617,8 +629,9 @@ def process_event(
             }
         ):
             if event["status"] == "succeeded":
-                ok = cache_success(
-                    session,
+
+                ok = commit_success(
+                    state,
                     node,
                     key,
                     event["artifactDigest"],
@@ -629,7 +642,7 @@ def process_event(
                     return "EVIDENCE_CONFLICT"
 
             else:
-                session["nodes"][node] = {
+                state["nodes"][node] = {
                     "status": event["status"],
                     "attempt": n,
                     "key": key,
@@ -638,29 +651,33 @@ def process_event(
                 }
 
             accepted.append(event_id)
-            session["eventIds"][event_id] = (
-                compact(event)
+            state["eventIds"][event_id] = compact(
+                event
             )
+
             return None
 
+        # Any other transition from started is a conflict.
         return "STATUS_CONFLICT"
 
     # --------------------------------------------------------
     # retryable_failed(n)
     # --------------------------------------------------------
 
-    if state["status"] == "retryable_failed":
-        n = state["attempt"]
+    if current["status"] == "retryable_failed":
+        n = current["attempt"]
 
+        # Lower attempt ignored.
         if event["attempt"] < n:
             ignored.append(event_id)
             return None
 
+        # Only n+1 started is valid.
         if (
             event["status"] == "started"
             and event["attempt"] == n + 1
         ):
-            session["nodes"][node] = {
+            state["nodes"][node] = {
                 "status": "started",
                 "attempt": n + 1,
                 "key": key,
@@ -669,9 +686,10 @@ def process_event(
             }
 
             accepted.append(event_id)
-            session["eventIds"][event_id] = (
-                compact(event)
+            state["eventIds"][event_id] = compact(
+                event
             )
+
             return None
 
         return "STATUS_CONFLICT"
@@ -680,18 +698,19 @@ def process_event(
     # terminal_failed
     # --------------------------------------------------------
 
-    if state["status"] == "terminal_failed":
+    if current["status"] == "terminal_failed":
         return "STATUS_CONFLICT"
 
     # --------------------------------------------------------
-    # succeeded without a cache should not normally occur.
+    # Defensive success state.
     # --------------------------------------------------------
 
-    if state["status"] == "succeeded":
+    if current["status"] == "succeeded":
+
         if event["status"] == "succeeded":
             if (
                 event["artifactDigest"]
-                != state["artifactDigest"]
+                != current["artifactDigest"]
             ):
                 return "EVIDENCE_CONFLICT"
 
@@ -701,94 +720,82 @@ def process_event(
     return None
 
 
-def node_response(
-    session,
+# ============================================================
+# RESPONSE STATE
+# ============================================================
+
+def make_node_response(
+    state,
     node,
 ):
-    inputs = session["inputs"]
+    parent = parent_of(node)
 
-    # Parent state is evaluated first.
-    p = parent(node)
+    # --------------------------------------------------------
+    # Parent not reusable => child has no key yet.
+    # --------------------------------------------------------
 
-    if p is not None:
-        parent_state = session["nodes"][p]
+    if parent is not None:
+        pstate = state["nodes"][parent]
 
-        if (
-            parent_state["status"]
-            == "terminal_failed"
-        ):
+        if pstate["status"] == "terminal_failed":
             return {
                 "node": node,
                 "action": "block",
                 "reasonCodes": [
                     "UPSTREAM_TERMINAL"
                 ],
-                "dependencyDigests": (
+                "dependencyDigests":
                     dependency_digests(
-                        inputs,
+                        state,
                         node,
                         None,
-                        None,
-                    )
-                ),
+                    ),
                 "triggeringEventIds": (
-                    [parent_state["eventId"]]
-                    if parent_state["eventId"]
+                    [pstate["eventId"]]
+                    if pstate["eventId"]
                     else []
                 ),
             }
 
-        if (
-            parent_state["status"]
-            != "succeeded"
-        ):
+        if pstate["status"] != "succeeded":
             return {
                 "node": node,
                 "action": "block",
                 "reasonCodes": [
                     "UPSTREAM_PENDING"
                 ],
-                "dependencyDigests": (
+                "dependencyDigests":
                     dependency_digests(
-                        inputs,
+                        state,
                         node,
                         None,
-                        None,
-                    )
-                ),
+                    ),
                 "triggeringEventIds": (
-                    [parent_state["eventId"]]
-                    if parent_state["eventId"]
+                    [pstate["eventId"]]
+                    if pstate["eventId"]
                     else []
                 ),
             }
 
-    # Parent is reusable, so now the key exists.
-    parent_artifact = (
-        None
-        if p is None
-        else session["nodes"][p][
-            "artifactDigest"
-        ]
-    )
-
-    key = make_key(
-        inputs,
+    # Parent is reusable now.
+    key = calculate_key(
+        state,
         node,
-        parent_artifact,
     )
 
     deps = dependency_digests(
-        inputs,
+        state,
         node,
         key,
-        parent_artifact,
     )
 
-    state = session["nodes"][node]
+    current = state["nodes"][node]
 
-    # Successful cache/current success.
-    if state["status"] == "succeeded":
+    # --------------------------------------------------------
+    # Cached/current success
+    # --------------------------------------------------------
+
+    if current["status"] == "succeeded":
         return {
             "node": node,
             "action": "reuse",
@@ -797,12 +804,15 @@ def node_response(
             ],
             "dependencyDigests": deps,
             "triggeringEventIds": [
-                state["eventId"]
+                current["eventId"]
             ],
         }
 
-    # Running.
-    if state["status"] == "started":
+    # --------------------------------------------------------
+    # Running
+    # --------------------------------------------------------
+
+    if current["status"] == "started":
         return {
             "node": node,
             "action": "block",
@@ -811,12 +821,15 @@ def node_response(
             ],
             "dependencyDigests": deps,
             "triggeringEventIds": [
-                state["eventId"]
+                current["eventId"]
             ],
         }
 
-    # Retryable.
-    if state["status"] == "retryable_failed":
+    # --------------------------------------------------------
+    # Retryable
+    # --------------------------------------------------------
+
+    if current["status"] == "retryable_failed":
         return {
             "node": node,
             "action": "rerun",
@@ -825,12 +838,15 @@ def node_response(
             ],
             "dependencyDigests": deps,
             "triggeringEventIds": [
-                state["eventId"]
+                current["eventId"]
             ],
         }
 
-    # Terminal.
-    if state["status"] == "terminal_failed":
+    # --------------------------------------------------------
+    # Terminal
+    # --------------------------------------------------------
+
+    if current["status"] == "terminal_failed":
         return {
             "node": node,
             "action": "block",
@@ -839,11 +855,14 @@ def node_response(
             ],
             "dependencyDigests": deps,
             "triggeringEventIds": [
-                state["eventId"]
+                current["eventId"]
             ],
         }
 
-    # No cache/current attempt.
+    # --------------------------------------------------------
+    # Ready with no cache.
+    # --------------------------------------------------------
+
     return {
         "node": node,
         "action": "rerun",
@@ -855,15 +874,26 @@ def node_response(
     }
 
 
+# ============================================================
+# ENDPOINT
+# ============================================================
+
 @app.post("/pipeline")
 async def pipeline(request: Request):
+
     try:
         body = await request.json()
     except Exception:
-        return error("INVALID_REQUEST")
+        return JSONResponse(
+            {"error": "INVALID_REQUEST"},
+            status_code=409,
+        )
 
-    if not validate_request(body):
-        return error("INVALID_REQUEST")
+    if not valid_request(body):
+        return JSONResponse(
+            {"error": "INVALID_REQUEST"},
+            status_code=409,
+        )
 
     session_name = body["session"]
     revision = body["revision"]
@@ -871,16 +901,16 @@ async def pipeline(request: Request):
     events = body["events"]
 
     # --------------------------------------------------------
-    # Obtain or create session.
+    # Get session.
     # --------------------------------------------------------
 
-    if session_name in SESSIONS:
-        original = SESSIONS[session_name]
+    if session_name not in SESSIONS:
+        original = new_session()
     else:
-        original = make_session()
+        original = SESSIONS[session_name]
 
-    # Work on a copy. Nothing is committed until the entire
-    # batch succeeds.
+    # Never mutate persistent state until the complete batch
+    # has succeeded.
     working = copy.deepcopy(original)
 
     # --------------------------------------------------------
@@ -888,6 +918,7 @@ async def pipeline(request: Request):
     # --------------------------------------------------------
 
     if working["revision"] is None:
+
         reset_revision(
             working,
             revision,
@@ -895,13 +926,16 @@ async def pipeline(request: Request):
         )
 
     elif revision < working["revision"]:
+
         # Older revision:
-        # events are ignored, current state is returned.
+        # retain current state and ignore its events.
         pass
 
     elif revision > working["revision"]:
-        # New revision replaces inputs and current attempt/
-        # terminal state. Successful cache survives.
+
+        # New revision:
+        # replace inputs/current state but retain immutable
+        # successful cache.
         reset_revision(
             working,
             revision,
@@ -909,20 +943,20 @@ async def pipeline(request: Request):
         )
 
     else:
-        # Same revision must have exactly the same complete
-        # inputs, including extra metadata.
+
+        # Same revision must have identical complete inputs.
         if (
-            fingerprint(inputs)
+            compact(inputs)
             != working["inputFingerprint"]
         ):
-            return error("REVISION_CONFLICT")
+            return JSONResponse(
+                {"error": "REVISION_CONFLICT"},
+                status_code=409,
+            )
 
     # --------------------------------------------------------
-    # Hydrate successful cache entries in DAG order.
-    #
-    # This is deliberately before event processing so a
-    # downstream event can use a parent that became reusable
-    # through an immutable cache hit.
+    # IMPORTANT:
+    # Rebuild reusable cache state BEFORE processing events.
     # --------------------------------------------------------
 
     hydrate_cache(working)
@@ -931,73 +965,113 @@ async def pipeline(request: Request):
     ignored = []
 
     # --------------------------------------------------------
-    # First validate event object shapes.
+    # Structural validation.
     #
-    # This prevents a malformed later event from partially
-    # committing earlier events.
+    # A malformed event causes the complete batch to fail
+    # before any event is committed.
     # --------------------------------------------------------
 
     for event in events:
-        if not validate_event_shape(event):
-            return error("INVALID_EVENT")
+        if not event_shape_valid(event):
+            return JSONResponse(
+                {"error": "INVALID_EVENT"},
+                status_code=409,
+            )
 
     # --------------------------------------------------------
-    # Process events in exact input order.
+    # Process in exact input order.
     # --------------------------------------------------------
 
     for event in events:
-        event_id = event["eventId"]
 
-        # Wrong revision events are ignored and do not reserve
-        # their IDs.
-        if event["revision"] != working["revision"]:
+        event_id = event.get("eventId")
+
+        # A malformed eventId is an invalid event, rather than
+        # consuming anything.
+        if not nonempty_string(event_id):
+            return JSONResponse(
+                {"error": "INVALID_EVENT"},
+                status_code=409,
+            )
+
+        # ----------------------------------------------------
+        # Older revision events are ignored FIRST.
+        #
+        # They do not consume event IDs.
+        # ----------------------------------------------------
+
+        if event.get("revision") != working["revision"]:
             ignored.append(event_id)
             continue
 
-        # Exact replay of an accepted event.
+        # ----------------------------------------------------
+        # Exact replay.
+        # ----------------------------------------------------
+
         if event_id in working["eventIds"]:
+
             old = working["eventIds"][event_id]
 
             if old == compact(event):
                 ignored.append(event_id)
                 continue
 
-            return error("EVENT_ID_CONFLICT")
+            return JSONResponse(
+                {"error": "EVENT_ID_CONFLICT"},
+                status_code=409,
+            )
 
-        # Invalid status/attempt/artifact/receipt are ignored.
-        # The shape validator catches structural failures.
-        if event["status"] not in STATUSES:
-            ignored.append(event_id)
-            continue
+        # ----------------------------------------------------
+        # Semantic invalid events are ignored and do not
+        # consume their IDs.
+        # ----------------------------------------------------
 
-        if not positive_safe_int(
-            event["attempt"]
+        if not isinstance(
+            event.get("revision"),
+            int,
         ):
             ignored.append(event_id)
             continue
 
-        # Unknown node is simply a wrong node.
-        if event["node"] not in NODES:
+        if not positive_safe_int(
+            event.get("attempt")
+        ):
             ignored.append(event_id)
             continue
 
-        # Invalid receipt/artifact is ignored.
-        if event["status"] == "succeeded":
-            if not valid_string(
-                event["artifactDigest"]
+        if event.get("node") not in NODES:
+            ignored.append(event_id)
+            continue
+
+        if event.get("status") not in STATUSES:
+            ignored.append(event_id)
+            continue
+
+        status = event["status"]
+
+        if status == "succeeded":
+            if not nonempty_string(
+                event.get("artifactDigest")
             ):
                 ignored.append(event_id)
                 continue
         else:
-            if event["artifactDigest"] is not None:
+            if event.get("artifactDigest") is not None:
                 ignored.append(event_id)
                 continue
+
+        if not isinstance(
+            event.get("key"),
+            str,
+        ):
+            ignored.append(event_id)
+            continue
 
         node = event["node"]
 
         if (
             node in {"register", "publish"}
-            and event["status"] == "succeeded"
+            and status == "succeeded"
         ):
             expected_receipt = (
                 "receipt:"
@@ -1006,38 +1080,44 @@ async def pipeline(request: Request):
                 + event["key"]
             )
 
-            if event["receiptId"] != expected_receipt:
+            if event.get("receiptId") != expected_receipt:
                 ignored.append(event_id)
                 continue
 
-        elif event["receiptId"] is not None:
+        elif event.get("receiptId") is not None:
             ignored.append(event_id)
             continue
 
-        result = process_event(
+        # ----------------------------------------------------
+        # Apply transition.
+        # ----------------------------------------------------
+
+        conflict = apply_event(
             working,
             event,
             accepted,
             ignored,
         )
 
-        if result is not None:
-            # No mutation escapes because we are working on a
-            # deep copy.
-            return error(result)
+        if conflict is not None:
+            # Atomic rollback: persistent state is untouched.
+            return JSONResponse(
+                {"error": conflict},
+                status_code=409,
+            )
 
     # --------------------------------------------------------
-    # Commit only after the whole batch succeeds.
+    # ATOMIC COMMIT
     # --------------------------------------------------------
 
     SESSIONS[session_name] = working
 
     # --------------------------------------------------------
-    # Readback in fixed DAG order.
+    # Deterministic readback in fixed DAG order.
     # --------------------------------------------------------
 
     nodes = [
-        node_response(
+        make_node_response(
             working,
             node,
         )
